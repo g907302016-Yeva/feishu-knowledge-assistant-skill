@@ -426,3 +426,49 @@ class UnifiedAnalyzer:
         if transcript and not parsed.clean_transcript.strip():
             parsed.clean_transcript = transcript
         return parsed
+
+    def run_structured_text_json(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        schema_model: type[BaseModel],
+        retries: int = 3,
+    ) -> str:
+        """统一双引擎纯文本结构化 JSON 推理（供知识定期内化与冲突仲裁使用，支持 Gemini 与 DeepSeek）。"""
+        last_exc: Exception | None = None
+        for attempt in range(1, retries + 1):
+            try:
+                if self.provider == "gemini":
+                    assert self._gemini_client is not None
+                    interaction = self._gemini_client.interactions.create(
+                        model=self.settings.gemini_model,
+                        system_instruction=system_prompt,
+                        input=user_prompt,
+                        response_format={
+                            "type": "text",
+                            "mime_type": "application/json",
+                            "schema": schema_model.model_json_schema(),
+                        },
+                    )
+                    if interaction.output_text:
+                        return interaction.output_text
+                    raise RuntimeError("Gemini 返回内容为空。")
+
+                return _call_openai_compatible_json(
+                    settings=self.settings,
+                    system_prompt=system_prompt,
+                    user_prompt=user_prompt,
+                    schema_model=schema_model,
+                )
+            except Exception as exc:
+                last_exc = exc
+                logger.warning(
+                    "结构化推理调用 (%s) 第 %d/%d 次失败: %s",
+                    self.provider,
+                    attempt,
+                    retries,
+                    exc,
+                )
+                if attempt < retries:
+                    time.sleep(2 * attempt)
+        raise RuntimeError(f"模型 ({self.provider}) 连续 {retries} 次调用失败: {last_exc}") from last_exc

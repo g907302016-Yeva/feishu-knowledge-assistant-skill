@@ -20,14 +20,19 @@ from lark_oapi.api.bitable.v1 import (
     CreateAppTableFieldRequest,
     CreateAppTableRecordRequest,
     ListAppTableFieldRequest,
+    ListAppTableRecordRequest,
     ListAppTableRequest,
     UpdateAppTableFieldRequest,
+    UpdateAppTableRecordRequest,
 )
 from lark_oapi.api.docx.v1 import (
+    BatchDeleteDocumentBlockChildrenRequest,
+    BatchDeleteDocumentBlockChildrenRequestBody,
     Block,
     CreateDocumentBlockChildrenRequest,
     CreateDocumentBlockChildrenRequestBody,
     Divider,
+    GetDocumentBlockChildrenRequest,
     Image,
     Link,
     PatchDocumentBlockRequest,
@@ -86,6 +91,34 @@ COMPENDIUM_META: dict[str, dict[str, str]] = {
         "env_attr": "feishu_doc_viral_url",
         "title": "🔥 爆款内容脚本拆解总册（自动归档）",
         "intro": "本总册由知识助理自动持续追加，专门拆解高赞爆款视频的黄金前3秒开头钩子、情绪节奏与可套用脚本结构。",
+    },
+}
+
+# 四本《活体方法论总纲》元数据（定期跨笔记归纳内化、去重提炼、支持人类冲突拍板）
+PLAYBOOK_META: dict[str, dict[str, str]] = {
+    CAT_AI: {
+        "state_key": "playbook_ai",
+        "title": "🧠 AI实战手册（活体总纲）",
+        "local_filename": "01_AI实战手册.md",
+        "intro": "本手册由知识助理定期跨笔记学习内化生成：自动融合无冲突新知、合并重复佐证，并在观点冲突时经用户拍板锁定，同步镜像至本地双层只读认知库。",
+    },
+    CAT_MEDIA: {
+        "state_key": "playbook_media",
+        "title": "🧠 自媒体增长法则（活体总纲）",
+        "local_filename": "02_自媒体增长法则.md",
+        "intro": "本手册由知识助理定期跨笔记学习内化生成：持续迭代选题、黄金前3秒、留存、账号定位与变现的核心法则，遇观点冲突自动提醒用户选择。",
+    },
+    CAT_FINANCE: {
+        "state_key": "playbook_finance",
+        "title": "🧠 投资理财原则（活体总纲）",
+        "local_filename": "03_投资理财原则.md",
+        "intro": "本手册由知识助理定期跨笔记学习内化生成：沉淀宏观周期、资产配置、估值判断与风控避坑的可执行原则，遇策略冲突由用户拍板锁定。",
+    },
+    CAT_VIRAL: {
+        "state_key": "playbook_viral",
+        "title": "🧠 爆款脚本公式库（活体总纲）",
+        "local_filename": "04_爆款脚本公式库.md",
+        "intro": "本手册由知识助理定期跨笔记学习内化生成：提炼可复用的开头钩子模板、情绪节奏骨架与爆款结构公式，可直接供 AI 写稿与脚本创作参考。",
     },
 }
 
@@ -482,6 +515,109 @@ class FeishuKnowledgeClient:
         self._save_state()
         return doc_token, wiki_url
 
+    def ensure_playbook_doc(self, category: str) -> tuple[str, str]:
+        """获取或自动创建某领域的《活体方法论总纲》文档，返回 (doc_token, doc_url)。"""
+        meta = PLAYBOOK_META[category]
+        cached = self.state.get(meta["state_key"])
+        if isinstance(cached, dict) and cached.get("doc_token") and cached.get("url"):
+            return cached["doc_token"], cached["url"]
+
+        logger.info("正在飞书知识库创建【%s】活体方法论总纲...", category)
+        doc_token, node_token, wiki_url = self._create_wiki_doc(meta["title"])
+        intro_blocks = [
+            _block_paragraph([_make_text_run(f"{CHINESE_INDENT}{meta['intro']}")]),
+            _block_divider(),
+        ]
+        self._append_blocks(doc_token, intro_blocks)
+        self.state[meta["state_key"]] = {
+            "doc_token": doc_token,
+            "node_token": node_token,
+            "url": wiki_url,
+        }
+        self._save_state()
+        return doc_token, wiki_url
+
+    def replace_doc_content(self, doc_token: str, blocks: list[Block]) -> None:
+        """清空云文档根块下全部现有内容并干净写入新版排版内容（用于更新《活体方法论总纲》）。"""
+        while True:
+            get_req = (
+                GetDocumentBlockChildrenRequest.builder()
+                .document_id(doc_token)
+                .block_id(doc_token)
+                .page_size(200)
+                .build()
+            )
+            get_resp = self.client.docx.v1.document_block_children.get(get_req)
+            if not get_resp.success():
+                raise RuntimeError(f"读取飞书云文档子块失败 (code={get_resp.code}, msg={get_resp.msg})")
+            items = (get_resp.data.items or []) if get_resp.data else []
+            if not items:
+                break
+            del_req = (
+                BatchDeleteDocumentBlockChildrenRequest.builder()
+                .document_id(doc_token)
+                .block_id(doc_token)
+                .request_body(
+                    BatchDeleteDocumentBlockChildrenRequestBody.builder()
+                    .start_index(0)
+                    .end_index(len(items))
+                    .build()
+                )
+                .build()
+            )
+            del_resp = self.client.docx.v1.document_block_children.batch_delete(del_req)
+            if not del_resp.success():
+                raise RuntimeError(f"清空飞书云文档旧内容失败 (code={del_resp.code}, msg={del_resp.msg})")
+            if not (get_resp.data and getattr(get_resp.data, "has_more", False)):
+                break
+
+        self._append_blocks(doc_token, blocks)
+
+    def list_bitable_records(self, page_size: int = 100) -> list[dict[str, Any]]:
+        """分页拉取多维表格全部记录，返回 [{record_id, fields}, ...]。"""
+        app_token, table_id = self._ensure_bitable_target()
+        records: list[dict[str, Any]] = []
+        page_token: str = ""
+        while True:
+            req_builder = (
+                ListAppTableRecordRequest.builder()
+                .app_token(app_token)
+                .table_id(table_id)
+                .page_size(page_size)
+            )
+            if page_token:
+                req_builder.page_token(page_token)
+            resp = self.client.bitable.v1.app_table_record.list(req_builder.build())
+            if not resp.success():
+                raise RuntimeError(f"读取多维表格记录失败 (code={resp.code}, msg={resp.msg})")
+            if resp.data and resp.data.items:
+                for item in resp.data.items:
+                    records.append({"record_id": item.record_id, "fields": dict(item.fields or {})})
+            if resp.data and resp.data.has_more and resp.data.page_token:
+                page_token = resp.data.page_token
+            else:
+                break
+        return records
+
+    def update_bitable_record_fields(self, record_id: str, fields: dict[str, Any]) -> bool:
+        """更新多维表格指定记录的部分字段（例如将「内化状态」标记为已内化/待裁决）。"""
+        if not record_id or not fields:
+            return False
+        app_token, table_id = self._ensure_bitable_target()
+        req = (
+            UpdateAppTableRecordRequest.builder()
+            .app_token(app_token)
+            .table_id(table_id)
+            .record_id(record_id)
+            .request_body(AppTableRecord.builder().fields(fields).build())
+            .build()
+        )
+        resp = self.client.bitable.v1.app_table_record.update(req)
+        if not resp.success():
+            logger.warning("更新多维表格记录 %s 失败 (code=%s, msg=%s)", record_id, resp.code, resp.msg)
+            return False
+        return True
+
     def init_feishu_schema(self) -> dict[str, Any]:
         """一键初始化/自检飞书多维表格字段与三本专题总册。"""
         app_token, table_id = self._ensure_bitable_target()
@@ -506,6 +642,7 @@ class FeishuKnowledgeClient:
             ("飞书文档链接", 15, []),
             ("抖音视频链接", 15, []),
             ("消化状态", 3, ["未消化", "已消化", "精华归档"]),
+            ("内化状态", 3, ["待内化", "已内化", "待裁决"]),
         ]
 
         created_fields: list[str] = []
@@ -566,17 +703,21 @@ class FeishuKnowledgeClient:
             else:
                 logger.warning("自动创建字段【%s】失败 (code=%s, msg=%s)", field_name, c_resp.code, c_resp.msg)
 
-        # 同时确保四本专题总册已就绪
+        # 同时确保四本专题总册与四本活体方法论总纲已就绪
         compendiums: dict[str, str] = {}
+        playbooks: dict[str, str] = {}
         for cat in (CAT_AI, CAT_MEDIA, CAT_FINANCE, CAT_VIRAL):
             _, url = self.ensure_compendium_doc(cat)
             compendiums[cat] = url
+            _, pb_url = self.ensure_playbook_doc(cat)
+            playbooks[cat] = pb_url
 
         return {
             "app_token": app_token,
             "table_id": table_id,
             "created_fields": created_fields,
             "compendiums": compendiums,
+            "playbooks": playbooks,
         }
 
     def archive_analysis(
@@ -750,6 +891,7 @@ class FeishuKnowledgeClient:
             "行动项": action_str,
             "飞书文档链接": _format_link("飞书文档链接", doc_url, analysis.title),
             "消化状态": "未消化",
+            "内化状态": "待内化",
         }
         if source_url:
             candidate_fields["抖音视频链接"] = _format_link("抖音视频链接", source_url, "打开原视频")

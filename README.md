@@ -21,6 +21,10 @@
     3. 💰 **投资理财**（自动识别投资理财、宏观财经、资产配置与风控）
     4. 🔥 **爆款内容脚本拆解**（不属于前三类时强制兜底拆解；属于前三类但开头钩子/结构极佳时也可交叉拆解）
   - 每条内容同时完成 **三处沉淀**：① 知识库独立云文档；② 追加进对应的专题总册；③ 写入总控多维表格（配合飞书原生自动化每周日定时提醒未消化清单）。
+- **🧬 定期知识内化 + 观点冲突仲裁 + 本地双层只读认知库（`v1.1.0` 新增）**
+  - **定期自动内化**：不再只是单条独立的流水账！支持 **每周日 21:00（含周一补跑）+ 待内化满 10 条自动触发 + 随时发 `/内化`**，自动扫描新笔记并跨篇去重提炼进 4 本飞书《活体方法论总纲》（同时支持 Gemini 与 DeepSeek 双引擎）；
+  - **观点冲突人类拍板**：无冲突新知自动合入，发现实质策略对立（例如“前3秒强钩子 vs 自然聊天切入”）绝不擅自覆盖，主动发飞书消息列出 **方案 A / 方案 B / AI 融合建议 C**，你在飞书回复 `C01 选C` 或自定义意见即可永久锁定；
+  - **本地双层只读认知库（`~/个人认知库/`）**：物理分离 **`01_我的实战经验库/`（第一顺位 · 通用铁律 + 分题材独立文件 + 生效铁律/避坑红线/待验证假设三分区）** 与 **`02_外部参考库_飞书自动同步/`（第二顺位）**，全程施加 `chmod 555 / 444` 操作系统硬锁（所有 AI 可读但绝不能在里面乱建项目），并支持 **“平时 0 读取、仅主动说‘参考经验库’才按需加载”** 的零浪费 Token 工作流（详见 [references/knowledge-synthesis-guide.md](references/knowledge-synthesis-guide.md)）。
 - **🎨 精品排版 + 生产级稳定保障**
   - 云文档自动插入 **居中圆形作者头像 + 居中账号名与热度**、正文标准中文 **首字缩进**、AI 自动识别核心重点并渲染为 **飞书原生加粗**；
   - **短链 + 作品唯一 ID 双层防重**：即便在抖音重新复制生成不同短链也能 100% 拦截（发 `重做 + 链接` 可强制重跑）；
@@ -110,22 +114,25 @@ feishu-knowledge-assistant-skill/
 ├── SKILL.md                           # 通用 Agent Skill 规范（兼容 豆包工作 / WorkBuddy / Antigravity / Claude Code）
 ├── README.md                          # 项目说明与快速开始
 ├── .env.example                       # 全量脱敏配置模板（Gemini / DeepSeek 双模式）
-├── main.py                            # 主入口（--mode knowledge|lapian / --init-feishu / --test-url）
+├── main.py                            # 主入口（--mode knowledge|lapian / --init-feishu / --synthesize / --test-url）
 ├── src/
 │   ├── config.py                      # 统一配置加载与飞书 URL 解析
 │   ├── douyin_parser.py               # 无水印视频/图文解析、360p@2fps 压缩与圆形头像裁剪
-│   ├── llm_analyzer.py                # Gemini 多模态 + DeepSeek(+ASR) 双引擎分析器
-│   ├── feishu_client.py               # 飞书云文档精排版、四本总册追加与多维表格写入
+│   ├── llm_analyzer.py                # Gemini 多模态 + DeepSeek(+ASR) 双引擎分析与结构化推理
+│   ├── feishu_client.py               # 飞书云文档精排版、四本总册、四本活体总纲与多维表格读写
+│   ├── knowledge_synthesizer.py       # 定期跨笔记内化、观点冲突仲裁与本地双层只读认知库同步
 │   ├── offline_sync.py                # 持久化待定队列 + 合盖/关机自动续跑补录
 │   ├── pipeline.py                    # 双层防重与核心归档流水线
-│   ├── bot.py                         # 「知识助理」长连接机器人
+│   ├── bot.py                         # 「知识助理」长连接机器人（含内化调度与冲突拍板交互）
 │   └── lapian_bot.py                  # 「拉片助理」长连接机器人
 ├── scripts/
+│   ├── update_experience.py           # 实战经验库安全原子入库工具（自动备份快照 + 重锁只读）
 │   ├── install_launchd.sh             # macOS 开机后台自启安装脚本
 │   └── package_skill_zip.sh           # 一键打包 WorkBuddy / 豆包工作 ZIP 技能包
 └── references/
     ├── feishu-setup-guide.md          # 飞书开放平台权限与多维表格配置手册
     ├── model-providers.md             # Gemini / DeepSeek / 豆包 / 通义千问切换指南
+    ├── knowledge-synthesis-guide.md   # 定期内化、冲突仲裁与本地双层只读认知库指南
     └── workbuddy-doubao-guide.md      # 豆包工作 / WorkBuddy 导入与触发指南
 ```
 

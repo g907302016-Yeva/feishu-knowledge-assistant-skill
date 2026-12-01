@@ -89,6 +89,11 @@ class Settings:
     lapian_feishu_app_id: str
     lapian_feishu_app_secret: str
     lapian_save_dir: Path
+    # 定期知识内化、冲突仲裁与本地双层只读认知库配置
+    local_vault_dir: Path
+    synthesize_batch_threshold: int
+    synthesize_weekly_day: int
+    synthesize_weekly_hour: int
 
     @classmethod
     def load(cls, env_path: Path | None = None) -> "Settings":
@@ -108,6 +113,7 @@ class Settings:
         }
         save_dir_str = os.getenv("VIDEO_SAVE_DIR", "./downloads/knowledge").strip()
         lapian_dir_str = os.getenv("LAPIAN_SAVE_DIR", "~/Videos/FeishuLapian").strip()
+        vault_dir_str = os.getenv("LOCAL_VAULT_DIR", "~/个人认知库").strip()
 
         return cls(
             llm_provider=provider,
@@ -135,6 +141,10 @@ class Settings:
             lapian_feishu_app_id=os.getenv("LAPIAN_FEISHU_APP_ID", "").strip(),
             lapian_feishu_app_secret=os.getenv("LAPIAN_FEISHU_APP_SECRET", "").strip(),
             lapian_save_dir=Path(lapian_dir_str).expanduser(),
+            local_vault_dir=Path(vault_dir_str).expanduser(),
+            synthesize_batch_threshold=int(os.getenv("SYNTHESIZE_BATCH_THRESHOLD", "10") or "10"),
+            synthesize_weekly_day=int(os.getenv("SYNTHESIZE_WEEKLY_DAY", "6") or "6"),
+            synthesize_weekly_hour=int(os.getenv("SYNTHESIZE_WEEKLY_HOUR", "21") or "21"),
         )
 
     def validate_llm(self) -> list[str]:

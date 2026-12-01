@@ -10,6 +10,7 @@ import sys
 from src.bot import FeishuDouyinBot
 from src.config import LOGS_DIR, Settings
 from src.feishu_client import FeishuKnowledgeClient
+from src.knowledge_synthesizer import KnowledgeSynthesizer, format_synthesis_report_text
 from src.lapian_bot import FeishuLapianBot
 from src.pipeline import DouyinToFeishuPipeline, format_feishu_reply
 
@@ -40,7 +41,12 @@ def main() -> int:
     parser.add_argument(
         "--init-feishu",
         action="store_true",
-        help="一键校验/补齐飞书多维表格字段，并在知识库自动创建三本专题总册文档",
+        help="一键校验/补齐飞书多维表格字段，并在知识库自动创建四本专题总册与四本活体方法论总纲",
+    )
+    parser.add_argument(
+        "--synthesize",
+        action="store_true",
+        help="立即执行一次全 4 领域知识内化扫描，刷新飞书活体总纲与本地双层只读认知库",
     )
     parser.add_argument(
         "--test-url",
@@ -92,6 +98,25 @@ def main() -> int:
         print("   - 四本专题总册已就绪：")
         for cat, url in res["compendiums"].items():
             print(f"     * 【{cat}】{url}")
+        print("   - 四本活体方法论总纲已就绪：")
+        for cat, url in (res.get("playbooks") or {}).items():
+            print(f"     * 【{cat}】{url}")
+        return 0
+
+    if args.synthesize:
+        missing = settings.validate(require_feishu=True)
+        if missing:
+            print("❌ 缺少必要配置，请先完善 .env 文件：")
+            for item in missing:
+                print(f"   - {item}")
+            return 1
+
+        feishu = FeishuKnowledgeClient(settings)
+        synthesizer = KnowledgeSynthesizer(settings, feishu)
+        report = synthesizer.run_synthesis(trigger_reason="命令行手动触发")
+        print("\n" + "=" * 60)
+        print(format_synthesis_report_text(report))
+        print("=" * 60)
         return 0
 
     if args.test_url:
