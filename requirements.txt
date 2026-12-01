@@ -1,0 +1,6 @@
+lark-oapi>=1.4.0
+httpx>=0.27.0
+pydantic>=2.7.0
+python-dotenv>=1.0.0
+# 如使用 LLM_PROVIDER=gemini，请安装 google-genai；如仅用 DeepSeek 可不装
+google-genai>=3.5.0
