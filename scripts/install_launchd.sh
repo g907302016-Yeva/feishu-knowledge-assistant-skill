@@ -1,5 +1,5 @@
 #!/bin/zsh
-# 通用 macOS 开机后台自启安装脚本（动态定位项目目录，不硬编码用户名）
+# 通用 macOS 开机后台自启安装脚本（动态定位项目目录，支持「知识助理 + 文案拉片 + 工具灵感」三独立守护进程）
 
 set -euo pipefail
 
@@ -59,14 +59,25 @@ EOF
     echo "✅ 已启动后台服务：${LABEL} (mode=${MODE})"
 }
 
+# 1. 必装：「知识助理」
 install_agent "com.feishu.knowledge-assistant" "knowledge" "knowledge_launchd"
 
-# 仅当 .env 中填写了拉片助理 App ID 时才安装拉片助理守护进程
+# 2. 按需自动安装：「文案拉片」
 if [[ -f "${PROJECT_DIR}/.env" ]] && grep -Eq "^LAPIAN_FEISHU_APP_ID=cli_" "${PROJECT_DIR}/.env"; then
     install_agent "com.feishu.lapian-assistant" "lapian" "lapian_launchd"
 else
-    echo "ℹ️  未在 .env 中检测到 LAPIAN_FEISHU_APP_ID，暂仅启动「知识助理」。"
+    echo "ℹ️  未在 .env 中检测到 LAPIAN_FEISHU_APP_ID，跳过「文案拉片」守护进程。"
 fi
 
+# 3. 按需自动安装：「工具灵感」
+if [[ -f "${PROJECT_DIR}/.env" ]] && grep -Eq "^TOOL_FEISHU_APP_ID=cli_" "${PROJECT_DIR}/.env"; then
+    install_agent "com.feishu.tool-inspiration" "tool" "tool_launchd"
+else
+    echo "ℹ️  未在 .env 中检测到 TOOL_FEISHU_APP_ID，跳过「工具灵感」守护进程。"
+fi
+
+echo ""
 echo "📄 知识助理日志：${PROJECT_DIR}/logs/bot.log"
-echo "📄 拉片助理日志：${PROJECT_DIR}/logs/lapian_bot.log"
+echo "📄 文案拉片日志：${PROJECT_DIR}/logs/lapian_bot.log"
+echo "📄 工具灵感日志：${PROJECT_DIR}/logs/tool_bot.log"
+echo "💡 内置休眠唤醒看门狗：合盖休眠后网络恢复 40s 内若长连接未自动恢复，将自动安全退出并由 launchd 在 1 秒内秒级重建！"

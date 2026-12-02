@@ -25,6 +25,7 @@ from .offline_sync import (
     is_network_online,
     is_transient_error,
     start_reliable_worker_loop,
+    start_ws_health_watchdog,
 )
 from .pipeline import DouyinToFeishuPipeline, format_duplicate_reply, format_feishu_reply
 
@@ -330,8 +331,8 @@ class FeishuDouyinBot:
             tracker=self.tracker,
             feishu_client=self.pipeline.feishu.client,
             execute_task=self._execute_task,
-            poll_interval_sec=20,
-            history_sync_every_sec=120,
+            poll_interval_sec=10,
+            history_sync_every_sec=30,
         )
         self._start_weekly_synthesis_loop()
         event_handler = (
@@ -345,8 +346,9 @@ class FeishuDouyinBot:
             event_handler=event_handler,
             log_level=lark.LogLevel.INFO,
         )
+        start_ws_health_watchdog(ws_client=ws_client, tracker=self.tracker, bot_key="knowledge")
         logger.info(
-            "🚀 正在启动飞书「知识助理」长连接机器人（引擎=%s，每周日/满%d条自动内化 + 冲突裁决 + 本地双层只读认知库）...",
+            "🚀 正在启动飞书「知识助理」长连接机器人（引擎=%s，休眠自愈看门狗 + 30秒离线补录 + 每周日/满%d条自动内化）...",
             self.settings.llm_provider,
             self.settings.synthesize_batch_threshold,
         )

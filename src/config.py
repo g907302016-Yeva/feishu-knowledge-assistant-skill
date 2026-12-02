@@ -85,10 +85,17 @@ class Settings:
     max_video_mb: int
     save_no_watermark_video: bool
     video_save_dir: Path
-    # 飞书拉片助理配置
+    # 飞书「文案拉片」配置（按账号/合集合并纯文案 8 维拆解，不留存视频）
     lapian_feishu_app_id: str
     lapian_feishu_app_secret: str
     lapian_save_dir: Path
+    lapian_wiki_parent_url: str
+    # 飞书「工具灵感」独立机器人与权限隔离多维表格配置
+    tool_feishu_app_id: str
+    tool_feishu_app_secret: str
+    tool_bitable_url: str
+    tool_bitable_wiki_url: str
+    tool_bitable_table_id: str
     # 定期知识内化、冲突仲裁与本地双层只读认知库配置
     local_vault_dir: Path
     synthesize_batch_threshold: int
@@ -141,6 +148,12 @@ class Settings:
             lapian_feishu_app_id=os.getenv("LAPIAN_FEISHU_APP_ID", "").strip(),
             lapian_feishu_app_secret=os.getenv("LAPIAN_FEISHU_APP_SECRET", "").strip(),
             lapian_save_dir=Path(lapian_dir_str).expanduser(),
+            lapian_wiki_parent_url=os.getenv("LAPIAN_WIKI_PARENT_URL", "").strip(),
+            tool_feishu_app_id=os.getenv("TOOL_FEISHU_APP_ID", "").strip(),
+            tool_feishu_app_secret=os.getenv("TOOL_FEISHU_APP_SECRET", "").strip(),
+            tool_bitable_url=os.getenv("TOOL_BITABLE_URL", "").strip(),
+            tool_bitable_wiki_url=os.getenv("TOOL_BITABLE_WIKI_URL", "").strip(),
+            tool_bitable_table_id=os.getenv("TOOL_BITABLE_TABLE_ID", "").strip(),
             local_vault_dir=Path(vault_dir_str).expanduser(),
             synthesize_batch_threshold=int(os.getenv("SYNTHESIZE_BATCH_THRESHOLD", "10") or "10"),
             synthesize_weekly_day=int(os.getenv("SYNTHESIZE_WEEKLY_DAY", "6") or "6"),

@@ -243,7 +243,11 @@ class UnifiedAnalyzer:
         if self.provider == "gemini":
             from google import genai
 
-            self._gemini_client = genai.Client(api_key=settings.gemini_api_key)
+            # 内置 90 秒单次请求硬超时，避免笔记本休眠断网后底层 socket 永久挂死
+            self._gemini_client = genai.Client(
+                api_key=settings.gemini_api_key,
+                http_options={"timeout": 90_000},
+            )
 
     def _gemini_upload_and_wait(self, file_path: str, retries: int = 3) -> object:
         assert self._gemini_client is not None
@@ -472,3 +476,104 @@ class UnifiedAnalyzer:
                 if attempt < retries:
                     time.sleep(2 * attempt)
         raise RuntimeError(f"模型 ({self.provider}) 连续 {retries} 次调用失败: {last_exc}") from last_exc
+
+    def run_media_json(
+        self,
+        media: DouyinMedia,
+        system_prompt: str,
+        meta_prompt: str,
+        schema_model: type[BaseModel],
+        audio_only: bool = False,
+        retries: int = 3,
+    ) -> tuple[str, str]:
+        """通用双引擎多模态/音频结构化推理（供工具灵感、文案拉片等模块复用）。
+
+        返回 `(json_text, asr_transcript)`：
+        - Gemini 模式：直接上传视频/音频/图文进行原生多模态理解，asr_transcript 为空；
+        - DeepSeek / OpenAI 兼容模式：先调用 ASR 将音频转文字，再连同元数据交由模型结构化输出。
+        """
+        last_exc: Exception | None = None
+        if self.provider == "gemini":
+            assert self._gemini_client is not None
+            # 当 audio_only=True 时构造轻量视图，避免误上传视频
+            target_media = media
+            if audio_only and media.media_type == "video":
+                target_media = DouyinMedia(
+                    source_url=media.source_url,
+                    item_id=media.item_id,
+                    media_type="video",
+                    raw_desc=media.raw_desc,
+                    author=media.author,
+                    audio_path=media.audio_path,
+                )
+            for attempt in range(1, retries + 1):
+                try:
+                    raw_json = self._gemini_run_multimodal(
+                        media=target_media,
+                        system_prompt=system_prompt,
+                        meta_prompt=meta_prompt,
+                        schema_model=schema_model,
+                    )
+                    return _extract_json_block(raw_json), ""
+                except Exception as exc:
+                    last_exc = exc
+                    logger.warning("Gemini 多模态结构化推理第 %d/%d 次失败: %s", attempt, retries, exc)
+                    if attempt < retries:
+                        time.sleep(2 * attempt)
+            raise RuntimeError(f"Gemini 多模态推理失败: {last_exc}") from last_exc
+
+        # DeepSeek / OpenAI 兼容路径：先 ASR 转文字再推理
+        transcript = _transcribe_audio(media.audio_path, self.settings)
+        user_prompt = (
+            f"{meta_prompt}\n\n"
+            f"【语音转文字口播稿】：\n"
+            f"{transcript or '（未提取到音频口播或未配置 ASR，请基于作品标题/简介尽量拆解）'}\n\n"
+            "请严格按照 JSON Schema 输出合法 JSON。"
+        )
+        raw_json = self.run_structured_text_json(
+            system_prompt=system_prompt,
+            user_prompt=user_prompt,
+            schema_model=schema_model,
+            retries=retries,
+        )
+        return _extract_json_block(raw_json), transcript
+
+    def run_text_with_search_json(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        schema_model: type[BaseModel],
+        retries: int = 3,
+    ) -> str:
+        """双引擎联网/核查结构化推理：
+        - Gemini 模式：开启官方 Google Search 实时联网搜索（tools=[{"type": "google_search"}]）；
+        - DeepSeek / OpenAI 兼容模式：平滑回退至结构化 JSON 推理（配合代码级 HTTP + GitHub API 实测校验）。
+        """
+        if self.provider == "gemini":
+            assert self._gemini_client is not None
+            last_exc: Exception | None = None
+            for attempt in range(1, retries + 1):
+                try:
+                    interaction = self._gemini_client.interactions.create(
+                        model=self.settings.gemini_model,
+                        system_instruction=system_prompt,
+                        input=user_prompt,
+                        tools=[{"type": "google_search"}],
+                    )
+                    raw_text = interaction.output_text or ""
+                    if raw_text:
+                        return _extract_json_block(raw_text)
+                    raise RuntimeError("Gemini 联网搜索推理返回为空。")
+                except Exception as exc:
+                    last_exc = exc
+                    logger.warning("Gemini 联网搜索推理第 %d/%d 次失败: %s", attempt, retries, exc)
+                    if attempt < retries:
+                        time.sleep(2 * attempt)
+            raise RuntimeError(f"Gemini 联网搜索连续 {retries} 次失败: {last_exc}") from last_exc
+
+        return self.run_structured_text_json(
+            system_prompt=system_prompt,
+            user_prompt=user_prompt,
+            schema_model=schema_model,
+            retries=retries,
+        )

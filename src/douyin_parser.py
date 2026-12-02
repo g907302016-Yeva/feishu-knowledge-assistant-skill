@@ -1,4 +1,4 @@
-"""抖音分享口令清洗、元数据解析与无水印媒体下载模块。"""
+"""抖音分享口令清洗、元数据解析（含账号/合集维度）与轻量音频/媒体提取模块。"""
 
 from __future__ import annotations
 
@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import tempfile
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
 from typing import Optional
 
@@ -16,7 +17,7 @@ import httpx
 
 logger = logging.getLogger(__name__)
 
-# 模拟 iPhone Safari 请求头，便于稳定获取抖音移动端分享页数据
+# 模拟 iPhone Safari 请求头，便于稳定获取移动端分享页数据
 MOBILE_UA = (
     "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) "
     "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 "
@@ -39,12 +40,16 @@ class DouyinMedia:
     media_type: str  # "video" | "images" | "text_only"
     raw_desc: str = ""
     author: str = ""
+    author_sec_uid: str = ""
+    mix_id: str = ""
+    mix_name: str = ""
+    publish_time: str = ""
     digg_count: int = 0
     comment_count: int = 0
     collect_count: int = 0
     share_count: int = 0
     video_path: Optional[Path] = None
-    raw_video_path: Optional[Path] = None  # 原始高清无水印视频路径（用于永久留存到本地）
+    raw_video_path: Optional[Path] = None  # 原始高清无水印视频路径（供截取高清 GIF 或可选留存）
     audio_path: Optional[Path] = None
     image_paths: list[Path] = field(default_factory=list)
     avatar_url: str = ""
@@ -67,9 +72,22 @@ def extract_douyin_url(text: str) -> Optional[str]:
     return match.group(0).rstrip(".,，。！!？?）)]")
 
 
+def extract_all_douyin_urls(text: str) -> list[str]:
+    """从一段文本中提取全部去重后的抖音链接（支持单条消息一次发多条视频链接）。"""
+    if not text:
+        return []
+    seen: set[str] = set()
+    urls: list[str] = []
+    for match in DOUYIN_URL_PATTERN.finditer(text):
+        u = match.group(0).rstrip(".,，。！!？?）)]")
+        if u and u not in seen:
+            seen.add(u)
+            urls.append(u)
+    return urls
+
+
 def _extract_item_id(url: str) -> tuple[Optional[str], bool]:
     """从重定向后的抖音 URL 中提取作品 ID，并判断是否为图文笔记。"""
-    # 兼容 /video/123456、/note/123456、/slides/123456 以及 modal_id=123456
     for pattern, is_note in (
         (r"/note/(\d+)", True),
         (r"/slides/(\d+)", True),
@@ -122,14 +140,14 @@ def _parse_router_data(html: str) -> Optional[dict]:
 
 
 def _compress_video_if_needed(video_path: Path, max_mb: int) -> tuple[Optional[Path], Optional[Path]]:
-    """将视频压为适合多模态分析的轻量小视频（360p/2fps/清晰人声），同时提取纯音频做网络兜底。"""
+    """将视频压为适合多模态分析的轻量小视频（360p/2fps/清晰人声），同时提取纯音频做网络兜底与 ASR 输入。"""
     size_mb = video_path.stat().st_size / (1024 * 1024)
     ffmpeg_bin = shutil.which("ffmpeg") or "/opt/homebrew/bin/ffmpeg"
     if not Path(ffmpeg_bin).exists():
         logger.warning("未找到 ffmpeg，跳过压缩，直接上传原视频 (%.1fMB)", size_mb)
         return video_path, None
 
-    # 无论视频大小，均提取一份极小的 MP3 音频（通常 <1MB），用于视频上传断连时的自动兜底
+    # 无论视频大小，均提取一份极小的 MP3 音频（通常 <1MB），用于 ASR 语音转写或视频上传断连自动兜底
     audio_path = video_path.with_name("audio.mp3")
     audio_cmd = [
         ffmpeg_bin,
@@ -155,7 +173,6 @@ def _compress_video_if_needed(video_path: Path, max_mb: int) -> tuple[Optional[P
     except Exception as exc:
         logger.warning("提取兜底音频失败: %s", exc)
 
-    # 小于 4MB 的短视频直接上传原片，大于 4MB 统一压缩至 360p@2fps（字幕画面清晰且仅 2~4MB）
     compress_threshold = min(max_mb, 4)
     if size_mb <= compress_threshold:
         return video_path, fallback_audio
@@ -223,7 +240,6 @@ def _download_and_crop_avatar(
         raw_path = work_dir / "avatar_raw.jpg"
         raw_path.write_bytes(resp.content)
 
-        # 用 ffmpeg 将头像裁成 200x200 圆形透明背景 PNG，展示更美观
         ffmpeg_bin = shutil.which("ffmpeg") or "/opt/homebrew/bin/ffmpeg"
         circle_path = work_dir / "avatar_circle.png"
         if Path(ffmpeg_bin).exists():
@@ -250,12 +266,13 @@ def _download_and_crop_avatar(
         return avatar_url, None
 
 
-def fetch_douyin_media(url: str, max_video_mb: int = 18) -> DouyinMedia:
-    """解析抖音链接并下载无水印视频或图文图片到本地临时目录。
+def fetch_douyin_media(url: str, max_video_mb: int = 18, audio_only: bool = False) -> DouyinMedia:
+    """解析抖音链接并提取媒体信息。
 
     Args:
         url: 抖音短链或作品链接
         max_video_mb: 视频自动压缩阈值（MB）
+        audio_only: True 时不留存任何视频文件，仅流式提取极小 MP3 人声用于纯文案转写（用完即删）
 
     Returns:
         DouyinMedia 对象，使用完毕后调用 cleanup() 释放临时目录。
@@ -264,7 +281,6 @@ def fetch_douyin_media(url: str, max_video_mb: int = 18) -> DouyinMedia:
     headers = {"User-Agent": MOBILE_UA, "Accept-Language": "zh-CN,zh;q=0.9"}
 
     try:
-        # 1. 跟随短链重定向，获取真实作品 ID
         with httpx.Client(headers=headers, follow_redirects=True, timeout=20.0) as client:
             resp = client.get(url)
             final_url = str(resp.url)
@@ -274,13 +290,11 @@ def fetch_douyin_media(url: str, max_video_mb: int = 18) -> DouyinMedia:
             if not item_id:
                 raise RuntimeError(f"无法从链接中解析抖音作品 ID：{final_url}")
 
-            # 2. 请求移动端分享页，解析作品 JSON
             share_kind = "note" if is_note else "video"
             share_url = f"https://www.iesdouyin.com/share/{share_kind}/{item_id}/"
             page_resp = client.get(share_url)
             item = _parse_router_data(page_resp.text)
             if not item and share_kind == "video":
-                # 某些图文分享链接重定向后未带 /note/，尝试以 note 重试
                 page_resp = client.get(f"https://www.iesdouyin.com/share/note/{item_id}/")
                 item = _parse_router_data(page_resp.text)
 
@@ -290,6 +304,16 @@ def fetch_douyin_media(url: str, max_video_mb: int = 18) -> DouyinMedia:
             raw_desc = (item.get("desc") or "").strip()
             author_obj = item.get("author") or {}
             author = (author_obj.get("nickname") or "").strip()
+            author_sec_uid = (author_obj.get("sec_uid") or "").strip()
+            mix_info = item.get("mix_info") or {}
+            mix_id = str(mix_info.get("mix_id") or "").strip()
+            mix_name = (mix_info.get("mix_name") or "").strip()
+            create_ts = int(item.get("create_time") or 0)
+            publish_time = (
+                datetime.fromtimestamp(create_ts).strftime("%Y-%m-%d")
+                if create_ts > 1_000_000_000
+                else ""
+            )
             stats = item.get("statistics") or {}
             avatar_url, avatar_path = _download_and_crop_avatar(client, author_obj, work_dir)
 
@@ -299,6 +323,10 @@ def fetch_douyin_media(url: str, max_video_mb: int = 18) -> DouyinMedia:
                 media_type="text_only",
                 raw_desc=raw_desc,
                 author=author,
+                author_sec_uid=author_sec_uid,
+                mix_id=mix_id,
+                mix_name=mix_name,
+                publish_time=publish_time,
                 digg_count=int(stats.get("digg_count") or 0),
                 comment_count=int(stats.get("comment_count") or 0),
                 collect_count=int(stats.get("collect_count") or 0),
@@ -308,11 +336,9 @@ def fetch_douyin_media(url: str, max_video_mb: int = 18) -> DouyinMedia:
                 work_dir=work_dir,
             )
 
-            # 3. 优先判断是否图文笔记（images 列表非空）
             images = item.get("images") or []
             if images:
                 saved_images: list[Path] = []
-                # 最多下载前 10 张图，避免过多图片拖慢多模态处理
                 for idx, img in enumerate(images[:10]):
                     url_list = img.get("url_list") or []
                     if not url_list:
@@ -333,7 +359,6 @@ def fetch_douyin_media(url: str, max_video_mb: int = 18) -> DouyinMedia:
                     media.image_paths = saved_images
                     return media
 
-            # 4. 提取无水印视频播放地址并下载
             video_obj = item.get("video") or {}
             play_addr = video_obj.get("play_addr") or {}
             url_list = play_addr.get("url_list") or []
@@ -341,6 +366,88 @@ def fetch_douyin_media(url: str, max_video_mb: int = 18) -> DouyinMedia:
                 return media
 
             play_url = url_list[0].replace("playwm", "play")
+
+            # 纯文案拉片模式：仅流式剥离极小 MP3 音轨供转写，不留存任何视频文件
+            if audio_only:
+                ffmpeg_bin = shutil.which("ffmpeg") or "/opt/homebrew/bin/ffmpeg"
+                audio_path = work_dir / f"audio_{item_id}.mp3"
+                extracted_ok = False
+                if Path(ffmpeg_bin).exists():
+                    try:
+                        with client.stream("GET", play_url, timeout=20.0) as probe_resp:
+                            direct_url = str(probe_resp.url)
+                        subprocess.run(
+                            [
+                                ffmpeg_bin,
+                                "-y",
+                                "-user_agent",
+                                MOBILE_UA,
+                                "-i",
+                                direct_url,
+                                "-vn",
+                                "-ac",
+                                "1",
+                                "-ar",
+                                "16000",
+                                "-acodec",
+                                "libmp3lame",
+                                "-b:a",
+                                "48k",
+                                str(audio_path),
+                            ],
+                            check=True,
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL,
+                            timeout=90,
+                        )
+                        if audio_path.exists() and audio_path.stat().st_size > 0:
+                            extracted_ok = True
+                    except Exception as exc:
+                        logger.info("ffmpeg 直链剥离音频失败，回退临时流提取后即删: %s", exc)
+
+                if not extracted_ok:
+                    tmp_mp4 = work_dir / f"tmp_{item_id}.mp4"
+                    with client.stream("GET", play_url, timeout=60.0) as v_resp:
+                        v_resp.raise_for_status()
+                        with tmp_mp4.open("wb") as fp:
+                            for chunk in v_resp.iter_bytes(chunk_size=1024 * 256):
+                                fp.write(chunk)
+                    try:
+                        if Path(ffmpeg_bin).exists():
+                            subprocess.run(
+                                [
+                                    ffmpeg_bin,
+                                    "-y",
+                                    "-i",
+                                    str(tmp_mp4),
+                                    "-vn",
+                                    "-ac",
+                                    "1",
+                                    "-ar",
+                                    "16000",
+                                    "-acodec",
+                                    "libmp3lame",
+                                    "-b:a",
+                                    "48k",
+                                    str(audio_path),
+                                ],
+                                check=True,
+                                stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL,
+                                timeout=90,
+                            )
+                    finally:
+                        if tmp_mp4.exists():
+                            try:
+                                tmp_mp4.unlink()
+                            except OSError:
+                                pass
+
+                if audio_path.exists() and audio_path.stat().st_size > 0:
+                    media.media_type = "video"
+                    media.audio_path = audio_path
+                return media
+
             raw_video_path = work_dir / f"douyin_{item_id}.mp4"
             with client.stream("GET", play_url, timeout=60.0) as v_resp:
                 v_resp.raise_for_status()

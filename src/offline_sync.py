@@ -1,16 +1,19 @@
-"""持久化待定任务队列 + 离线消息开机补录模块。
+"""持久化待定任务队列 + 离线消息开机秒级补录 + WebSocket 断连/休眠假死自愈看门狗。
 
 核心保障：
 1. 收到任何任务先落盘到 pending_tasks（待定队列），只有真正执行成功才移入 completed_ids；
-2. 遇到笔记本合盖休眠、断网、ReadTimeout、连接中断等网络/临时异常时，不丢弃任务，自动挂起留在待定队列；
-3. 后台守护线程每 20 秒检测一次网络与待定队列，笔记本一开盖联网即自动续跑，无需用户重新发送；
-4. 同时定时补拉关机期间飞书未推送的离线历史消息，做到关机/合盖全场景零丢单。
+2. 遇到笔记本合盖休眠、断网、ReadTimeout、Broken pipe 等异常时，自动挂起留在待定队列（最多重试 30 次）；
+3. 后台守护线程每 10 秒检查待定队列、每 30 秒（开机 3 秒内首次）补拉关机/离线期间的历史消息；
+4. in-flight 超时看门狗（300 秒）：防止底层网络半死导致任务永久卡死；
+5. WebSocket 健康看门狗：检测到 macOS 休眠唤醒后长连接未恢复，或联网状态下长连接断连超 40 秒卡死，
+   自动安全退出并由 macOS launchd (KeepAlive) 在 1 秒内秒级重建全新干净连接，彻底杜绝假死。
 """
 
 from __future__ import annotations
 
 import json
 import logging
+import os
 import socket
 import threading
 import time
@@ -66,13 +69,14 @@ def is_network_online(timeout: float = 2.5) -> bool:
 
 
 class OfflineSyncTracker:
-    """持久化管理：已完成消息 + 待定重试队列 + 离线历史消息游标。"""
+    """持久化管理：已完成消息 + 待定重试队列 + 离线历史消息游标 + 卡死任务自动解锁。"""
 
     def __init__(self, bot_key: str) -> None:
         self.bot_key = bot_key
         self.path: Path = DATA_DIR / f"sync_cursor_{bot_key}.json"
         self._lock = threading.Lock()
-        self._in_flight: set[str] = set()
+        # message_id -> 开始执行时间戳（用于检测底层卡死超过 300 秒的僵尸任务）
+        self._in_flight: dict[str, float] = {}
         self._data: dict[str, Any] = self._load()
 
     def _load(self) -> dict[str, Any]:
@@ -81,7 +85,6 @@ class OfflineSyncTracker:
                 raw = json.loads(self.path.read_text(encoding="utf-8"))
                 if isinstance(raw, dict):
                     raw.setdefault("chats", {})
-                    # 兼容旧字段 processed_ids -> completed_ids
                     completed = list(raw.get("completed_ids") or raw.get("processed_ids") or [])
                     raw["completed_ids"] = completed
                     raw.setdefault("pending_tasks", {})
@@ -118,6 +121,7 @@ class OfflineSyncTracker:
         chat_id: str,
         raw_content: str,
         create_time_ms: str = "",
+        from_offline_sync: bool = False,
     ) -> bool:
         """将新消息写入持久化待定队列。若已完成或已在队列中则返回 False。"""
         with self._lock:
@@ -135,6 +139,7 @@ class OfflineSyncTracker:
                 "retries": 0,
                 "next_retry_at": 0,
                 "notified_paused": False,
+                "from_offline_sync": from_offline_sync,
                 "created_at": int(time.time()),
                 "last_error": "",
             }
@@ -148,19 +153,13 @@ class OfflineSyncTracker:
             self._data["pending_tasks"].pop(message_id, None)
             if message_id and message_id not in self._data["completed_ids"]:
                 self._data["completed_ids"].append(message_id)
-            self._in_flight.discard(message_id)
+            self._in_flight.pop(message_id, None)
             self._save()
 
-    def postpone_task(self, message_id: str, error_msg: str, max_retries: int = 8) -> tuple[bool, bool]:
-        """将因休眠/断网中断的任务挂起留在待定队列等待自动续跑。
-
-        Returns:
-            (kept_in_queue, should_notify_user):
-              kept_in_queue=True 表示继续挂起自动重试；False 表示已达最大重试次数放弃。
-              should_notify_user=True 表示这是首次挂起，可温和发一条提示（避免重复刷屏）。
-        """
+    def postpone_task(self, message_id: str, error_msg: str, max_retries: int = 30) -> tuple[bool, bool]:
+        """将因休眠/断网中断的任务挂起留在待定队列等待自动续跑（最多重试 30 次）。"""
         with self._lock:
-            self._in_flight.discard(message_id)
+            self._in_flight.pop(message_id, None)
             task = self._data["pending_tasks"].get(message_id)
             if not task:
                 return False, False
@@ -173,8 +172,7 @@ class OfflineSyncTracker:
                 self._save()
                 return False, False
 
-            # 退避等待时间：15s -> 30s -> 60s -> 120s -> 180s -> 300s
-            delays = [15, 30, 60, 120, 180, 300, 300, 300]
+            delays = [10, 20, 30, 45, 60]
             wait_sec = delays[min(retries - 1, len(delays) - 1)]
             should_notify = not bool(task.get("notified_paused"))
 
@@ -186,16 +184,39 @@ class OfflineSyncTracker:
             return True, should_notify
 
     def try_claim_in_flight(self, message_id: str) -> bool:
-        """防止同一条待定任务被并发线程重复拉起。"""
+        """防止同一条待定任务被并发线程重复拉起，并记录开始时间。"""
         with self._lock:
             if message_id in self._in_flight:
                 return False
-            self._in_flight.add(message_id)
+            self._in_flight[message_id] = time.time()
             return True
 
     def release_in_flight(self, message_id: str) -> None:
         with self._lock:
-            self._in_flight.discard(message_id)
+            self._in_flight.pop(message_id, None)
+
+    def active_in_flight_count(self) -> int:
+        with self._lock:
+            return len(self._in_flight)
+
+    def evict_stale_in_flight(self, max_age_sec: int = 300) -> list[str]:
+        """释放执行超过 5 分钟无响应的僵尸任务，允许巡检线程重新拉起续跑。"""
+        now = time.time()
+        evicted: list[str] = []
+        with self._lock:
+            for mid, started_at in list(self._in_flight.items()):
+                if now - started_at >= max_age_sec:
+                    self._in_flight.pop(mid, None)
+                    evicted.append(mid)
+        if evicted:
+            logger.warning(
+                "[%s] 检测到 %d 条卡死超 %ds 的任务，已释放重新排队: %s",
+                self.bot_key,
+                len(evicted),
+                max_age_sec,
+                evicted,
+            )
+        return evicted
 
     def get_due_pending_tasks(self) -> list[dict[str, Any]]:
         """获取当前已到重试时间、且未在执行中的待定任务列表。"""
@@ -222,7 +243,7 @@ class OfflineSyncTracker:
             return dict(self._data.get("chats") or {})
 
     def catch_up_missed_messages(self, feishu_client: lark.Client) -> int:
-        """主动拉取电脑关机期间用户在私聊中发来的历史消息，全部加入 pending_tasks 待定队列。"""
+        """主动拉取电脑关机/休眠期间用户在私聊中发来的历史消息，全部加入 pending_tasks 待定队列。"""
         chats = self.get_tracked_chats()
         if not chats:
             return 0
@@ -230,7 +251,8 @@ class OfflineSyncTracker:
         added = 0
         now_sec = int(time.time())
         for chat_id, last_ts in chats.items():
-            start_ts = max(last_ts - 180, now_sec - 7 * 86400)
+            # 往前多回溯 10 分钟（且最多回溯 7 天），防时钟漂移漏消息
+            start_ts = max(last_ts - 600, now_sec - 7 * 86400)
             req = (
                 ListMessageRequest.builder()
                 .container_id_type("chat")
@@ -244,10 +266,19 @@ class OfflineSyncTracker:
             try:
                 resp = feishu_client.im.v1.message.list(req)
             except Exception as exc:
-                logger.debug("[%s] 补拉历史消息网络异常 (chat=%s): %s", self.bot_key, chat_id, exc)
+                logger.warning("[%s] 补拉离线历史消息网络异常 (chat=%s): %s", self.bot_key, chat_id, exc)
                 continue
 
-            if not resp.success() or not resp.data or not resp.data.items:
+            if not resp.success():
+                logger.warning(
+                    "[%s] 补拉离线历史消息接口返回失败 (chat=%s, code=%s, msg=%s)",
+                    self.bot_key,
+                    chat_id,
+                    resp.code,
+                    resp.msg,
+                )
+                continue
+            if not resp.data or not resp.data.items:
                 continue
 
             for item in resp.data.items:
@@ -268,6 +299,7 @@ class OfflineSyncTracker:
                     chat_id=chat_id,
                     raw_content=raw_content,
                     create_time_ms=str(item.create_time or ""),
+                    from_offline_sync=True,
                 ):
                     logger.info("[%s] 发现离线历史消息，已加入待定队列: %s", self.bot_key, msg_id)
                     added += 1
@@ -279,19 +311,20 @@ def start_reliable_worker_loop(
     tracker: OfflineSyncTracker,
     feishu_client: lark.Client,
     execute_task: Callable[[str, str, str, bool], None],
-    poll_interval_sec: int = 20,
-    history_sync_every_sec: int = 120,
+    poll_interval_sec: int = 10,
+    history_sync_every_sec: int = 30,
 ) -> None:
     """后台常驻巡检线程：
-    - 每 20 秒检查网络并自动续跑所有因合盖/断网挂起的待定任务；
-    - 开机 5 秒后及之后每 2 分钟补拉一次关机期间的飞书离线历史消息。
+    - 开机 3 秒后立刻补拉关机期间离线消息，之后每 30 秒补拉一次；
+    - 每 10 秒检查待定队列自动续跑，并自动解救卡死超 5 分钟的僵尸任务。
     """
 
     def _loop() -> None:
-        time.sleep(5)
+        time.sleep(3)
         last_history_sync = 0.0
         while True:
             try:
+                tracker.evict_stale_in_flight(max_age_sec=300)
                 if is_network_online():
                     now = time.time()
                     if now - last_history_sync >= history_sync_every_sec:
@@ -303,12 +336,13 @@ def start_reliable_worker_loop(
                         mid = task["message_id"]
                         if not tracker.try_claim_in_flight(mid):
                             continue
-                        is_retry = int(task.get("retries", 0)) > 0
+                        is_retry = int(task.get("retries", 0)) > 0 or bool(task.get("from_offline_sync"))
                         logger.info(
-                            "[%s] 自动续跑待定任务: %s (retry=%d)",
+                            "[%s] 自动续跑/补跑待定任务: %s (retry=%d, offline=%s)",
                             tracker.bot_key,
                             mid,
                             int(task.get("retries", 0)),
+                            bool(task.get("from_offline_sync")),
                         )
                         threading.Thread(
                             target=execute_task,
@@ -320,3 +354,76 @@ def start_reliable_worker_loop(
             time.sleep(poll_interval_sec)
 
     threading.Thread(target=_loop, daemon=True, name=f"reliable-queue-{tracker.bot_key}").start()
+
+
+def _is_ws_connected(ws_client: Any) -> bool:
+    """检查 lark.ws.Client 当前底层 WebSocket 是否处于真实连通状态。"""
+    conn = getattr(ws_client, "_conn", None)
+    if conn is None:
+        return False
+    if getattr(conn, "closed", False):
+        return False
+    state = getattr(conn, "state", None)
+    if state is not None and str(state).upper().endswith("CLOSED"):
+        return False
+    return True
+
+
+def start_ws_health_watchdog(
+    ws_client: Any,
+    tracker: OfflineSyncTracker,
+    bot_key: str,
+    check_interval_sec: int = 10,
+    max_disconnected_sec: int = 40,
+) -> None:
+    """WebSocket 健康看门狗 + 休眠唤醒自愈：
+
+    解决 lark-oapi 在笔记本合盖休眠/网络切换后偶发重连协程卡死的问题：
+    - 检测到系统休眠唤醒（墙钟跳变 > 45s）且联网后长连接未恢复 -> 优雅退出交由守护进程（launchd）秒级重建；
+    - 检测到本机已联网但长连接连续断开超 40 秒未恢复 -> 优雅退出重建；
+    - 所有未完成任务均已持久化在 pending_tasks 中，重建后 3 秒内自动续跑，零丢单。
+    """
+
+    def _watchdog() -> None:
+        time.sleep(25)
+        last_wall_ts = time.time()
+        disconnected_since: float | None = None
+
+        while True:
+            time.sleep(check_interval_sec)
+            now = time.time()
+            wall_jump = now - last_wall_ts
+            last_wall_ts = now
+
+            if wall_jump > check_interval_sec + 35:
+                logger.info("[%s] ⏰ 检测到电脑从休眠唤醒（跨度 %.0fs），等待网络与长连接校验...", bot_key, wall_jump)
+                time.sleep(6)
+                if is_network_online() and not _is_ws_connected(ws_client):
+                    logger.warning("[%s] 🔄 休眠唤醒后长连接未自动恢复，触发进程重建！", bot_key)
+                    os._exit(1)
+                disconnected_since = None if _is_ws_connected(ws_client) else time.time()
+                continue
+
+            if _is_ws_connected(ws_client):
+                disconnected_since = None
+                continue
+
+            if not is_network_online():
+                disconnected_since = None
+                continue
+
+            if disconnected_since is None:
+                disconnected_since = now
+                continue
+
+            dead_for = now - disconnected_since
+            effective_limit = 90 if tracker.active_in_flight_count() > 0 else max_disconnected_sec
+            if dead_for >= effective_limit:
+                logger.warning(
+                    "[%s] 🚨 本机已联网但飞书长连接连续断连 %.0fs 未恢复（判定为重连卡死），触发进程重建！",
+                    bot_key,
+                    dead_for,
+                )
+                os._exit(1)
+
+    threading.Thread(target=_watchdog, daemon=True, name=f"ws-watchdog-{bot_key}").start()
